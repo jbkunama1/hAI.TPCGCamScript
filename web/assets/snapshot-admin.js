@@ -2,15 +2,18 @@
   var $ = function (id) { return document.getElementById(id); };
   if (!$("snap-form")) return;
 
-  // curl/wget-Quelle: Auswahl und Textfeld werden hier ergaenzt
-  (function addCurlSource() {
+  // Zusaetzliche Quellen (curl/wget-Befehl, FTP/FTPS-Abruf): Auswahl und Felder werden hier ergaenzt
+  (function addSources() {
     var sel = $("snap-source");
-    if (!sel.querySelector('option[value="curl"]')) {
-      var o = document.createElement("option");
-      o.value = "curl";
-      o.textContent = "curl-/wget-Befehl (einfuegen)";
-      sel.appendChild(o);
-    }
+    [["curl", "curl-/wget-Befehl (einfuegen)"], ["ftp", "FTP-/FTPS-Server (Bild dort abholen)"]].forEach(function (p) {
+      if (!sel.querySelector('option[value="' + p[0] + '"]')) {
+        var o = document.createElement("option");
+        o.value = p[0];
+        o.textContent = p[1];
+        sel.appendChild(o);
+      }
+    });
+    var anchor = $("snap-custom");
     if (!$("snap-curl")) {
       var box = document.createElement("div");
       box.id = "snap-curl";
@@ -22,7 +25,31 @@
         'Unterstützt: URL, -u/--user/--password, -H/--header, -k/--no-check-certificate, -A/-U, -m/-T, -L, -s/-q, -o/-O (ignoriert). ' +
         'Bildformate: JPEG, PNG, WebP (PNG/WebP werden zu JPEG umgewandelt). ' +
         'Passwörter werden nach dem Speichern maskiert; zum Ändern den Befehl komplett neu einfügen.</div>';
-      $("snap-custom").parentNode.insertBefore(box, $("snap-custom").nextSibling);
+      anchor.parentNode.insertBefore(box, anchor.nextSibling);
+      anchor = box;
+    } else {
+      anchor = $("snap-curl");
+    }
+    if (!$("snap-ftp")) {
+      var f = document.createElement("div");
+      f.id = "snap-ftp";
+      f.style.display = "none";
+      f.innerHTML =
+        '<select id="snap-ftp-proto">' +
+        '<option value="ftp">FTP (unverschlüsselt)</option>' +
+        '<option value="ftps">FTPS explizit (AUTH TLS, Port 21)</option>' +
+        '<option value="ftps-implicit">FTPS implizit (Port 990)</option>' +
+        '</select>' +
+        '<input type="text" id="snap-ftp-host" placeholder="FTP-Server, z. B. ftp.example.de oder 192.168.178.20" />' +
+        '<input type="text" id="snap-ftp-port" placeholder="Port (leer = 21 bzw. 990 bei implizitem FTPS)" />' +
+        '<input type="text" id="snap-ftp-user" placeholder="Benutzer" autocomplete="off" />' +
+        '<input type="password" id="snap-ftp-pass" placeholder="Passwort" autocomplete="new-password" />' +
+        '<input type="text" id="snap-ftp-path" placeholder="Pfad: /kamera/bild.jpg  oder Verzeichnis mit / am Ende, z. B. /kamera/ (neuestes Bild)" />' +
+        '<label class="checkbox-row"><input type="checkbox" id="snap-ftp-passive" checked /> Passiver Modus (Standard)</label>' +
+        '<label class="checkbox-row"><input type="checkbox" id="snap-ftp-verify" /> TLS-Zertifikat prüfen (aus bei selbstsigniert)</label>' +
+        '<div class="hint">Der Server holt das Bild aktiv per FTP/FTPS ab. Format JPEG, PNG oder WebP. ' +
+        'Bei einem Verzeichnis (Pfad endet auf /) wird das neueste Bild genommen. Reines FTP überträgt Passwort und Bild unverschlüsselt.</div>';
+      anchor.parentNode.insertBefore(f, anchor.nextSibling);
     }
   })();
 
@@ -32,13 +59,15 @@
 
   function applyVisibility() {
     var src = $("snap-source").value;
+    var generic = (src === "curl" || src === "ftp") ? "none" : "";
     $("snap-reolink").style.display = src === "reolink" ? "" : "none";
     $("snap-custom").style.display = src === "custom" ? "" : "none";
     $("snap-curl").style.display = src === "curl" ? "" : "none";
-    // Login steckt bei curl/wget im Befehl selbst
-    $("snap-user").style.display = src === "curl" ? "none" : "";
-    $("snap-pass").style.display = src === "curl" ? "none" : "";
-    $("snap-verify").parentNode.style.display = src === "curl" ? "none" : "";
+    $("snap-ftp").style.display = src === "ftp" ? "" : "none";
+    // Login steckt bei curl/wget im Befehl, bei FTP in den eigenen Feldern
+    $("snap-user").style.display = generic;
+    $("snap-pass").style.display = generic;
+    $("snap-verify").parentNode.style.display = generic;
     $("snap-fields").style.opacity = mode() === "snapshot" ? "1" : "0.55";
   }
 
@@ -52,6 +81,14 @@
       channel: $("snap-channel").value,
       url: $("snap-url").value,
       command: $("snap-command").value,
+      ftp_proto: $("snap-ftp-proto").value,
+      ftp_host: $("snap-ftp-host").value,
+      ftp_port: $("snap-ftp-port").value,
+      ftp_user: $("snap-ftp-user").value,
+      ftp_password: $("snap-ftp-pass").value,
+      ftp_path: $("snap-ftp-path").value,
+      ftp_passive: $("snap-ftp-passive").checked,
+      ftp_verify_tls: $("snap-ftp-verify").checked,
       user: $("snap-user").value,
       password: $("snap-pass").value,
       verify_tls: $("snap-verify").checked,
@@ -78,6 +115,15 @@
     $("snap-channel").value = c.channel;
     $("snap-url").value = c.url || "";
     $("snap-command").value = c.command || "";
+    $("snap-ftp-proto").value = c.ftp_proto || "ftp";
+    $("snap-ftp-host").value = c.ftp_host || "";
+    $("snap-ftp-port").value = c.ftp_port || "";
+    $("snap-ftp-user").value = c.ftp_user || "";
+    $("snap-ftp-pass").value = "";
+    $("snap-ftp-pass").placeholder = c.ftp_password ? "(gespeichert – leer lassen zum Beibehalten)" : "Passwort";
+    $("snap-ftp-path").value = c.ftp_path || "";
+    $("snap-ftp-passive").checked = c.ftp_passive !== false;
+    $("snap-ftp-verify").checked = !!c.ftp_verify_tls;
     $("snap-user").value = c.user || "";
     $("snap-pass").value = "";
     $("snap-pass").placeholder = c.password ? "(gespeichert – leer lassen zum Beibehalten)" : "Passwort";

@@ -4,13 +4,15 @@ Modus 'ftp': nichts wird geholt, Kameras laden per FTP hoch.
 Modus 'snapshot': dieser Worker holt periodisch ein Bild (JPEG, PNG oder WebP) von einer URL
 (z. B. Reolink cgi-bin/api.cgi?cmd=Snap) und legt es als JPEG in /data/input ab.
 Quellen: 'reolink' (URL aus Host/Kanal), 'custom' (fertige URL) oder 'curl'
-(eine eingefuegte curl-/wget-Zeile; sie wird nur ausgewertet, nie ausgefuehrt).
+(eine eingefuegte curl-/wget-Zeile; sie wird nur ausgewertet, nie ausgefuehrt)
+oder 'ftp' (der Worker verbindet sich aktiv per FTP/FTPS zu einem anderen Server und holt dort das Bild).
 Die Weiterverarbeitung uebernimmt unveraendert der camera_worker.
 
 Start als Worker: python -m app.snapshot
 """
 
 import base64
+import ftplib
 import io
 import json
 import logging
@@ -30,6 +32,7 @@ from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 from app import db
+from app.ftp_source import PROTOS as FTP_PROTOS, fetch_ftp
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 INPUT_DIR = DATA_DIR / "input"
@@ -50,7 +53,7 @@ TARGETS = {
     "padel_01": "Padel 01 -> input/padel/JJJJ/MM/TT/Padel_01_snap_*.jpg",
 }
 
-SOURCES = ("reolink", "custom", "curl")
+SOURCES = ("reolink", "custom", "curl", "ftp")
 
 DEFAULTS = {
     "mode": "ftp",
@@ -63,6 +66,14 @@ DEFAULTS = {
     "password": "",
     "url": "",
     "command": "",
+    "ftp_proto": "ftp",
+    "ftp_host": "",
+    "ftp_port": "",
+    "ftp_user": "",
+    "ftp_password": "",
+    "ftp_path": "",
+    "ftp_passive": True,
+    "ftp_verify_tls": False,
     "verify_tls": False,
     "interval": 60,
     "timeout": 15,
@@ -99,6 +110,7 @@ def public_config(cfg):
     out = dict(cfg)
     out["password"] = MASK if cfg.get("password") else ""
     out["command"] = mask_command(cfg.get("command", ""))
+    out["ftp_password"] = MASK if cfg.get("ftp_password") else ""
     return out
 
 
@@ -314,6 +326,28 @@ def sanitize(body, old):
     if pw not in (None, "", MASK):
         cfg["password"] = str(pw)
 
+    ftp_proto = body.get("ftp_proto", cfg.get("ftp_proto", "ftp"))
+    if ftp_proto not in FTP_PROTOS:
+        raise ValueError("FTP-Protokoll ungueltig")
+    ftp_host = str(body.get("ftp_host", cfg.get("ftp_host", ""))).strip()
+    ftp_host = re.sub(r"^(ftps?|sftp)://", "", ftp_host).strip("/")
+    if ftp_host and not re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", ftp_host):
+        raise ValueError("FTP-Host ungueltig")
+    ftp_port = str(body.get("ftp_port", cfg.get("ftp_port", ""))).strip()
+    if ftp_port:
+        ftp_port = str(_int(ftp_port, "FTP-Port", 1, 65535))
+    ftp_path = str(body.get("ftp_path", cfg.get("ftp_path", ""))).strip()
+    if ftp_path and (re.search(r"[\x00-\x1f]", ftp_path) or ".." in ftp_path.split("/")):
+        raise ValueError("FTP-Pfad ungueltig")
+    ftp_user = str(body.get("ftp_user", cfg.get("ftp_user", ""))).strip()
+    if re.search(r"[\x00-\x1f]", ftp_user):
+        raise ValueError("FTP-Benutzer ungueltig")
+    fpw = body.get("ftp_password")
+    if fpw not in (None, "", MASK):
+        if re.search(r"[\x00-\x1f]", str(fpw)):
+            raise ValueError("FTP-Passwort ungueltig")
+        cfg["ftp_password"] = str(fpw)
+
     cfg.update({
         "mode": mode,
         "source": source,
@@ -322,6 +356,13 @@ def sanitize(body, old):
         "port": port,
         "url": url,
         "command": command,
+        "ftp_proto": ftp_proto,
+        "ftp_host": ftp_host,
+        "ftp_port": ftp_port,
+        "ftp_path": ftp_path,
+        "ftp_user": ftp_user,
+        "ftp_passive": bool(body.get("ftp_passive", cfg.get("ftp_passive", True))),
+        "ftp_verify_tls": bool(body.get("ftp_verify_tls", cfg.get("ftp_verify_tls", False))),
         "user": str(body.get("user", cfg["user"])).strip(),
         "https": bool(body.get("https", cfg["https"])),
         "verify_tls": bool(body.get("verify_tls", cfg["verify_tls"])),
@@ -336,6 +377,10 @@ def sanitize(body, old):
             raise ValueError("Fuer den Snapshot-Modus fehlt die URL")
         if source == "curl" and not cfg["command"]:
             raise ValueError("Fuer den Snapshot-Modus fehlt der curl-/wget-Befehl")
+        if source == "ftp" and not cfg["ftp_host"]:
+            raise ValueError("Fuer den Snapshot-Modus fehlt der FTP-Host")
+        if source == "ftp" and not cfg["ftp_path"]:
+            raise ValueError("Fuer den Snapshot-Modus fehlt der FTP-Pfad (Datei, oder Verzeichnis mit / am Ende)")
     return cfg
 
 
@@ -381,49 +426,60 @@ def _result(ok, message, **extra):
     return res
 
 
-def fetch_once(cfg, save=True):
+def _fetch_http(cfg):
+    """HTTP-Abruf (reolink, custom, curl). Rueckgabe: (data, content_type, host)."""
     timeout = int(cfg.get("timeout", 15))
     verify = bool(cfg.get("verify_tls"))
     headers = {"User-Agent": "hAI-TPCG-Snapshot/1.0", "Accept": "image/jpeg,image/png,image/webp,*/*"}
-    try:
-        if cfg["source"] == "curl":
-            cmd = parse_command(cfg.get("command", ""))
-            url = cmd["url"]
-            headers.update(cmd["headers"])
-            if cmd["user"]:
-                token = base64.b64encode(f"{cmd['user']}:{cmd['password']}".encode()).decode()
-                headers["Authorization"] = "Basic " + token
-                # Zugangsdaten nicht in der URL mitschicken
-                sp = urlsplit(url)
-                if sp.username:
-                    url = sp._replace(netloc=sp.netloc.split("@")[-1]).geturl()
-            verify = not cmd["insecure"]
-            if cmd["timeout"]:
-                timeout = cmd["timeout"]
-        else:
-            url = build_url(cfg)
-            if cfg["source"] == "custom" and cfg.get("user"):
-                token = base64.b64encode(f"{cfg['user']}:{cfg.get('password', '')}".encode()).decode()
-                headers["Authorization"] = "Basic " + token
-    except ValueError as e:
-        return _result(False, str(e))
+    if cfg["source"] == "curl":
+        cmd = parse_command(cfg.get("command", ""))
+        url = cmd["url"]
+        headers.update(cmd["headers"])
+        if cmd["user"]:
+            token = base64.b64encode(f"{cmd['user']}:{cmd['password']}".encode()).decode()
+            headers["Authorization"] = "Basic " + token
+            # Zugangsdaten nicht in der URL mitschicken
+            sp = urlsplit(url)
+            if sp.username:
+                url = sp._replace(netloc=sp.netloc.split("@")[-1]).geturl()
+        verify = not cmd["insecure"]
+        if cmd["timeout"]:
+            timeout = cmd["timeout"]
+    else:
+        url = build_url(cfg)
+        if cfg["source"] == "custom" and cfg.get("user"):
+            token = base64.b64encode(f"{cfg['user']}:{cfg.get('password', '')}".encode()).decode()
+            headers["Authorization"] = "Basic " + token
 
     ctx = None
     if url.startswith("https"):
         ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
-
     host = _safe_host(url)
-    t0 = time.time()
     try:
         with urlopen(Request(url, headers=headers), timeout=timeout, context=ctx) as r:
-            data = r.read(MAX_BYTES + 1)
-            ctype = r.headers.get("Content-Type", "")
+            return r.read(MAX_BYTES + 1), r.headers.get("Content-Type", ""), host
     except HTTPError as e:
-        return _result(False, f"{host}: HTTP {e.code}")
+        raise IOError(f"{host}: HTTP {e.code}")
     except URLError as e:
-        return _result(False, f"{host}: Verbindungsfehler ({e.reason})")
+        raise IOError(f"{host}: Verbindungsfehler ({e.reason})")
     except Exception as e:
-        return _result(False, f"{host}: {e!r}")
+        raise IOError(f"{host}: {e!r}")
+
+
+def fetch_once(cfg, save=True):
+    t0 = time.time()
+    try:
+        if cfg["source"] == "ftp":
+            host = cfg.get("ftp_host") or "?"
+            try:
+                data, fname = fetch_ftp(cfg, MAX_BYTES)
+            except ftplib.all_errors as e:
+                return _result(False, f"{host}: FTP-Fehler ({e})")
+            ctype = "ftp:" + fname
+        else:
+            data, ctype, host = _fetch_http(cfg)
+    except (ValueError, IOError) as e:
+        return _result(False, str(e))
 
     ms = int((time.time() - t0) * 1000)
     if len(data) > MAX_BYTES:
