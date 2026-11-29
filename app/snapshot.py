@@ -1,19 +1,23 @@
 """Snapshot-Abruf (HTTP) als Alternative/Ergaenzung zum FTP-Upload.
 
 Modus 'ftp': nichts wird geholt, Kameras laden per FTP hoch.
-Modus 'snapshot': dieser Worker holt periodisch ein JPEG von einer URL
-(z. B. Reolink cgi-bin/api.cgi?cmd=Snap) und legt es in /data/input ab.
+Modus 'snapshot': dieser Worker holt periodisch ein Bild (JPEG, PNG oder WebP) von einer URL
+(z. B. Reolink cgi-bin/api.cgi?cmd=Snap) und legt es als JPEG in /data/input ab.
+Quellen: 'reolink' (URL aus Host/Kanal), 'custom' (fertige URL) oder 'curl'
+(eine eingefuegte curl-/wget-Zeile; sie wird nur ausgewertet, nie ausgefuehrt).
 Die Weiterverarbeitung uebernimmt unveraendert der camera_worker.
 
 Start als Worker: python -m app.snapshot
 """
 
 import base64
+import io
 import json
 import logging
 import os
 import random
 import re
+import shlex
 import ssl
 import string
 import sys
@@ -22,7 +26,7 @@ from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 from app import db
@@ -46,6 +50,8 @@ TARGETS = {
     "padel_01": "Padel 01 -> input/padel/JJJJ/MM/TT/Padel_01_snap_*.jpg",
 }
 
+SOURCES = ("reolink", "custom", "curl")
+
 DEFAULTS = {
     "mode": "ftp",
     "source": "reolink",
@@ -56,6 +62,7 @@ DEFAULTS = {
     "user": "",
     "password": "",
     "url": "",
+    "command": "",
     "verify_tls": False,
     "interval": 60,
     "timeout": 15,
@@ -91,11 +98,12 @@ def load_config():
 def public_config(cfg):
     out = dict(cfg)
     out["password"] = MASK if cfg.get("password") else ""
+    out["command"] = mask_command(cfg.get("command", ""))
     return out
 
 
 def save_config(cfg, actor=None):
-    # Direkt speichern (nicht ueber db.set_setting), damit das Passwort nicht im Audit-Log landet
+    # Direkt speichern (nicht ueber db.set_setting), damit Passwoerter nicht im Audit-Log landen
     with db._connect() as conn:
         conn.execute(
             "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) "
@@ -119,13 +127,164 @@ def _int(value, name, lo, hi):
     return n
 
 
+# ----------------- curl/wget-Befehl -----------------
+
+CMD_MAX_LEN = 4000
+_CURL_FLAGS = {"-s", "-S", "-sS", "-Ss", "-f", "-L", "-k", "-q", "-v", "-i", "-I0", "--silent", "--show-error",
+               "--fail", "--location", "--insecure", "--compressed", "--no-progress-meter"}
+_CURL_ARGS = {"-o", "-O", "-m", "-A", "-u", "-H", "--output", "--max-time", "--connect-timeout", "--retry",
+              "--user-agent", "--user", "--header", "--url"}
+_WGET_FLAGS = {"-q", "-nv", "-N", "-c", "--quiet", "--no-verbose", "--no-check-certificate", "--no-cache",
+               "--no-http-keep-alive", "--content-disposition", "--auth-no-challenge"}
+_WGET_ARGS = {"-O", "-T", "-U", "-t", "--output-document", "--timeout", "--tries", "--user-agent", "--user",
+              "--password", "--http-user", "--http-password", "--header", "--referer"}
+
+
+def _split_command(cmd):
+    cmd = (cmd or "").replace("\\\r\n", " ").replace("\\\n", " ").strip()
+    if not cmd:
+        raise ValueError("Kein curl/wget-Befehl angegeben")
+    if len(cmd) > CMD_MAX_LEN:
+        raise ValueError("Befehl zu lang")
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError as e:
+        raise ValueError(f"Befehl nicht lesbar: {e}")
+    if not tokens:
+        raise ValueError("Kein curl/wget-Befehl angegeben")
+    return tokens
+
+
+def parse_command(cmd):
+    """Liest URL, Header, Login und TLS-Option aus einer curl-/wget-Zeile.
+
+    Der Befehl wird NIE ausgefuehrt, nur zerlegt. Unbekannte Optionen werden abgelehnt.
+    """
+    tokens = _split_command(cmd)
+    tool = None
+    if os.path.basename(tokens[0]) in ("curl", "wget"):
+        tool = os.path.basename(tokens.pop(0))
+    flags, args = (_CURL_FLAGS, _CURL_ARGS) if tool == "curl" else (
+        (_WGET_FLAGS, _WGET_ARGS) if tool == "wget" else (_CURL_FLAGS | _WGET_FLAGS, _CURL_ARGS | _WGET_ARGS))
+
+    out = {"tool": tool or "url", "url": "", "headers": {}, "user": "", "password": "", "insecure": False,
+           "timeout": None}
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        i += 1
+        if t.startswith("-") and len(t) > 1:
+            name, val = (t.split("=", 1) + [None])[:2] if t.startswith("--") else (t, None)
+            if name in flags and val is None:
+                if name in ("-k", "--insecure", "--no-check-certificate"):
+                    out["insecure"] = True
+                continue
+            if name in args:
+                if val is None:
+                    if i >= len(tokens):
+                        raise ValueError(f"Option {name} braucht einen Wert")
+                    val = tokens[i]
+                    i += 1
+                if name in ("-H", "--header"):
+                    if ":" not in val:
+                        raise ValueError("Header muss die Form 'Name: Wert' haben")
+                    hk, hv = val.split(":", 1)
+                    out["headers"][hk.strip()] = hv.strip()
+                elif name == "-u" or (name == "--user" and tool != "wget"):
+                    u, _, p = val.partition(":")
+                    out["user"] = u
+                    out["password"] = p
+                elif name in ("--user", "--http-user"):
+                    out["user"] = val
+                elif name in ("--password", "--http-password"):
+                    out["password"] = val
+                elif name in ("-A", "-U", "--user-agent"):
+                    out["headers"]["User-Agent"] = val
+                elif name == "--referer":
+                    out["headers"]["Referer"] = val
+                elif name in ("-m", "--max-time", "-T", "--timeout"):
+                    try:
+                        out["timeout"] = max(1, min(120, int(float(val))))
+                    except ValueError:
+                        raise ValueError(f"{name}: Zahl erwartet")
+                elif name == "--url":
+                    out["url"] = val
+                continue
+            raise ValueError(f"Option '{name}' wird nicht unterstuetzt")
+        if out["url"]:
+            raise ValueError(f"Unerwartetes Argument: {t[:40]}")
+        out["url"] = t
+
+    if not re.match(r"^https?://", out["url"] or ""):
+        raise ValueError("Im Befehl fehlt eine http(s)://-URL")
+    sp = urlsplit(out["url"])
+    if sp.username and not out["user"]:
+        out["user"] = unquote(sp.username)
+        out["password"] = unquote(sp.password or "")
+    return out
+
+
+def mask_command(cmd):
+    """Maskiert Passwoerter im Befehl fuer die Anzeige."""
+    if not cmd:
+        return ""
+    try:
+        tokens = shlex.split(cmd.replace("\\\n", " "))
+    except ValueError:
+        return MASK
+    res = []
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        res.append(t)
+        i += 1
+        if t in ("-u", "--user") and i < len(tokens) and ":" in tokens[i]:
+            res.append(tokens[i].split(":", 1)[0] + ":" + MASK)
+            i += 1
+        elif t in ("--password", "--http-password") and i < len(tokens):
+            res.append(MASK)
+            i += 1
+        elif t.startswith(("--password=", "--http-password=")):
+            res[-1] = t.split("=", 1)[0] + "=" + MASK
+        elif t.startswith(("--user=", "--http-user=")) and ":" in t:
+            res[-1] = t.split(":", 1)[0] + ":" + MASK
+        elif re.match(r"^https?://[^/@\s]+:[^/@\s]*@", t):
+            res[-1] = re.sub(r"^(https?://[^/@:\s]+):[^/@\s]*@", r"\1:" + MASK + "@", t)
+    return shlex.join(res)
+
+
+def detect_image(data):
+    if data.startswith(b"\xff\xd8"):
+        return "jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def to_jpeg(data):
+    from PIL import Image
+    with Image.open(io.BytesIO(data)) as img:
+        if img.mode in ("RGBA", "LA", "P"):
+            img = img.convert("RGBA")
+            bg = Image.new("RGB", img.size, (255, 255, 255))
+            bg.paste(img, mask=img.split()[-1])
+            img = bg
+        else:
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=92)
+        return buf.getvalue()
+
+
 def sanitize(body, old):
     cfg = dict(old)
     mode = body.get("mode", cfg["mode"])
     if mode not in ("ftp", "snapshot"):
         raise ValueError("Modus ungueltig")
     source = body.get("source", cfg["source"])
-    if source not in ("reolink", "custom"):
+    if source not in SOURCES:
         raise ValueError("Quelle ungueltig")
     target = body.get("target", cfg["target"])
     if target not in TARGETS:
@@ -144,6 +303,13 @@ def sanitize(body, old):
     if url and not re.match(r"^https?://", url):
         raise ValueError("URL muss mit http:// oder https:// beginnen")
 
+    command = str(body.get("command", cfg.get("command", ""))).strip()
+    if MASK in command:
+        # Maskierte Anzeige zurueckgeschickt: gespeicherten Befehl behalten
+        command = cfg.get("command", "")
+    if command:
+        parse_command(command)
+
     pw = body.get("password")
     if pw not in (None, "", MASK):
         cfg["password"] = str(pw)
@@ -155,6 +321,7 @@ def sanitize(body, old):
         "host": host,
         "port": port,
         "url": url,
+        "command": command,
         "user": str(body.get("user", cfg["user"])).strip(),
         "https": bool(body.get("https", cfg["https"])),
         "verify_tls": bool(body.get("verify_tls", cfg["verify_tls"])),
@@ -167,12 +334,16 @@ def sanitize(body, old):
             raise ValueError("Fuer den Snapshot-Modus fehlt der Host")
         if source == "custom" and not cfg["url"]:
             raise ValueError("Fuer den Snapshot-Modus fehlt die URL")
+        if source == "curl" and not cfg["command"]:
+            raise ValueError("Fuer den Snapshot-Modus fehlt der curl-/wget-Befehl")
     return cfg
 
 
 # ----------------- Abruf -----------------
 
 def build_url(cfg):
+    if cfg["source"] == "curl":
+        return parse_command(cfg.get("command", ""))["url"]
     if cfg["source"] == "custom":
         if not cfg["url"]:
             raise ValueError("Keine URL konfiguriert")
@@ -211,24 +382,40 @@ def _result(ok, message, **extra):
 
 
 def fetch_once(cfg, save=True):
+    timeout = int(cfg.get("timeout", 15))
+    verify = bool(cfg.get("verify_tls"))
+    headers = {"User-Agent": "hAI-TPCG-Snapshot/1.0", "Accept": "image/jpeg,image/png,image/webp,*/*"}
     try:
-        url = build_url(cfg)
+        if cfg["source"] == "curl":
+            cmd = parse_command(cfg.get("command", ""))
+            url = cmd["url"]
+            headers.update(cmd["headers"])
+            if cmd["user"]:
+                token = base64.b64encode(f"{cmd['user']}:{cmd['password']}".encode()).decode()
+                headers["Authorization"] = "Basic " + token
+                # Zugangsdaten nicht in der URL mitschicken
+                sp = urlsplit(url)
+                if sp.username:
+                    url = sp._replace(netloc=sp.netloc.split("@")[-1]).geturl()
+            verify = not cmd["insecure"]
+            if cmd["timeout"]:
+                timeout = cmd["timeout"]
+        else:
+            url = build_url(cfg)
+            if cfg["source"] == "custom" and cfg.get("user"):
+                token = base64.b64encode(f"{cfg['user']}:{cfg.get('password', '')}".encode()).decode()
+                headers["Authorization"] = "Basic " + token
     except ValueError as e:
         return _result(False, str(e))
 
-    headers = {"User-Agent": "hAI-TPCG-Snapshot/1.0", "Accept": "image/jpeg,*/*"}
-    if cfg["source"] == "custom" and cfg.get("user"):
-        token = base64.b64encode(f"{cfg['user']}:{cfg.get('password', '')}".encode()).decode()
-        headers["Authorization"] = "Basic " + token
-
     ctx = None
     if url.startswith("https"):
-        ctx = ssl.create_default_context() if cfg.get("verify_tls") else ssl._create_unverified_context()
+        ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
 
     host = _safe_host(url)
     t0 = time.time()
     try:
-        with urlopen(Request(url, headers=headers), timeout=int(cfg.get("timeout", 15)), context=ctx) as r:
+        with urlopen(Request(url, headers=headers), timeout=timeout, context=ctx) as r:
             data = r.read(MAX_BYTES + 1)
             ctype = r.headers.get("Content-Type", "")
     except HTTPError as e:
@@ -241,14 +428,21 @@ def fetch_once(cfg, save=True):
     ms = int((time.time() - t0) * 1000)
     if len(data) > MAX_BYTES:
         return _result(False, f"{host}: Antwort groesser als {MAX_BYTES} Bytes")
-    if not data.startswith(b"\xff\xd8"):
+    fmt = detect_image(data)
+    if not fmt:
         snippet = re.sub(r"[^\x20-\x7e]", "", data[:120].decode("latin-1"))
-        return _result(False, f"{host}: kein JPEG (Content-Type '{ctype}', Anfang: {snippet})")
+        return _result(False, f"{host}: kein JPEG/PNG/WebP (Content-Type '{ctype}', Anfang: {snippet})")
     if len(data) < MIN_BYTES:
-        return _result(False, f"{host}: JPEG zu klein ({len(data)} Bytes)")
+        return _result(False, f"{host}: Bild zu klein ({len(data)} Bytes)")
+
+    if fmt != "jpeg":
+        try:
+            data = to_jpeg(data)
+        except Exception as e:
+            return _result(False, f"{host}: Umwandlung {fmt} -> JPEG fehlgeschlagen ({e!r})")
 
     if not save:
-        return _result(True, f"{host}: JPEG ok, {len(data)} Bytes in {ms} ms (Test, nicht gespeichert)", bytes=len(data))
+        return _result(True, f"{host}: {fmt.upper()} ok, {len(data)} Bytes in {ms} ms (Test, nicht gespeichert)", bytes=len(data))
 
     dest, prefix = target_path(cfg["target"])
     try:
@@ -264,7 +458,8 @@ def fetch_once(cfg, save=True):
         return _result(False, f"Speichern fehlgeschlagen: {e!r}")
 
     rel = str(dest.relative_to(DATA_DIR))
-    return _result(True, f"{host}: {len(data)} Bytes in {ms} ms -> {rel}", bytes=len(data), file=rel)
+    note = "" if fmt == "jpeg" else f" ({fmt.upper()} -> JPEG)"
+    return _result(True, f"{host}: {len(data)} Bytes in {ms} ms{note} -> {rel}", bytes=len(data), file=rel)
 
 
 # ----------------- Status -----------------

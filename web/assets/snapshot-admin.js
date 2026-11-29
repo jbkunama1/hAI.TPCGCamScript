@@ -2,6 +2,30 @@
   var $ = function (id) { return document.getElementById(id); };
   if (!$("snap-form")) return;
 
+  // curl/wget-Quelle: Auswahl und Textfeld werden hier ergaenzt
+  (function addCurlSource() {
+    var sel = $("snap-source");
+    if (!sel.querySelector('option[value="curl"]')) {
+      var o = document.createElement("option");
+      o.value = "curl";
+      o.textContent = "curl-/wget-Befehl (einfuegen)";
+      sel.appendChild(o);
+    }
+    if (!$("snap-curl")) {
+      var box = document.createElement("div");
+      box.id = "snap-curl";
+      box.style.display = "none";
+      box.innerHTML =
+        '<textarea id="snap-command" rows="4" spellcheck="false" ' +
+        'placeholder="curl -u benutzer:passwort -k &quot;https://192.168.178.60/cgi-bin/api.cgi?cmd=Snap&amp;channel=0&quot;"></textarea>' +
+        '<div class="hint">Eine curl- oder wget-Zeile einfügen (oder nur die URL). Sie wird nur ausgewertet, nie ausgeführt. ' +
+        'Unterstützt: URL, -u/--user/--password, -H/--header, -k/--no-check-certificate, -A/-U, -m/-T, -L, -s/-q, -o/-O (ignoriert). ' +
+        'Bildformate: JPEG, PNG, WebP (PNG/WebP werden zu JPEG umgewandelt). ' +
+        'Passwörter werden nach dem Speichern maskiert; zum Ändern den Befehl komplett neu einfügen.</div>';
+      $("snap-custom").parentNode.insertBefore(box, $("snap-custom").nextSibling);
+    }
+  })();
+
   function mode() {
     return document.querySelector('input[name="snap-mode"]:checked').value;
   }
@@ -10,6 +34,11 @@
     var src = $("snap-source").value;
     $("snap-reolink").style.display = src === "reolink" ? "" : "none";
     $("snap-custom").style.display = src === "custom" ? "" : "none";
+    $("snap-curl").style.display = src === "curl" ? "" : "none";
+    // Login steckt bei curl/wget im Befehl selbst
+    $("snap-user").style.display = src === "curl" ? "none" : "";
+    $("snap-pass").style.display = src === "curl" ? "none" : "";
+    $("snap-verify").parentNode.style.display = src === "curl" ? "none" : "";
     $("snap-fields").style.opacity = mode() === "snapshot" ? "1" : "0.55";
   }
 
@@ -22,6 +51,7 @@
       https: $("snap-https").checked,
       channel: $("snap-channel").value,
       url: $("snap-url").value,
+      command: $("snap-command").value,
       user: $("snap-user").value,
       password: $("snap-pass").value,
       verify_tls: $("snap-verify").checked,
@@ -47,6 +77,7 @@
     $("snap-https").checked = !!c.https;
     $("snap-channel").value = c.channel;
     $("snap-url").value = c.url || "";
+    $("snap-command").value = c.command || "";
     $("snap-user").value = c.user || "";
     $("snap-pass").value = "";
     $("snap-pass").placeholder = c.password ? "(gespeichert – leer lassen zum Beibehalten)" : "Passwort";
